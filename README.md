@@ -1,389 +1,138 @@
 # okpage
 
-Lean on modern browser standards, cloud tools, and good test and build practices to build an ok webpage. Forget about Node.js for a while.
+Dec 1, 2026 · @Steve
 
-The browser is the runtime. Protobuf is the contract. Go is the backend. Types flow from `.proto` files to editor squiggles with no compilation step in between.
+## Overview
 
----
+okpage is a way to build an OK web page. The browser is the runtime, a `.proto` file is the contract between client and server, and there is very little machinery in between.
+
+It is a small library, a code generator and a set of patterns. It is also a statement of taste: web development is more fun when the file you save is the file the browser runs.
 
 ## Principles
 
-- **No bundler in the dev loop.** Import maps and ES modules handle dependency resolution in the browser. The code you write is the code that runs.
-- **Types as communication.** `.proto` definitions are the single source of truth for data shapes. A Go CLI generates both runtime JS and `.d.ts` type declarations. VS Code typechecks your plain JS against these — red squiggles when you get a field name wrong, autocomplete when you don't.
-- **Go toolchain.** Code generation, backend server, CLI utilities, and the test runner bridge are all Go. Node.js exists in the repo only as a publish target (npm/cdnjs) and for `tsc --noEmit` in CI.
-- **Ship less.** One JS library file via CDN. No framework. Shadow DOM for CSS isolation. QUnit for testing. That's the dependency list.
+Tools may check your code or generate new files, but no tool rewrites the code you wrote. A type checker is welcome because it only reads. A code generator is welcome because it writes new files. Bundlers and compilers that stand between your file and the browser are not.
 
----
+The interesting parts of an app are pure functions over typed plain data. An RPC takes a request and returns a response. A state change takes the old state and a message and returns the new state. A view takes state and returns a template. Each can be tested by calling it.
 
-## Repository structure
+Choices are judged by how fast a mistake becomes visible, to a person or to an AI. The fastest signal is a red squiggle in the editor. The next is a unit test. The last is an end-to-end run. All three should take seconds.
 
-```
-okpage/
-├── jslib/          → okpage.js: lit-html + redux + side-effect middleware
-├── proto/          → Go CLI: .proto → .js + .d.ts codegen
-├── twirp/          → Example twirp backend, Cloud Run config, e2e tests
-└── examples/
-    ├── hello/      → lit-html + redux basics, minimal unit test
-    ├── todo/       → frontend-only todo app, unit tested
-    └── todo-twirp/ → full-stack todo app, e2e tested
-```
+## Environment
 
----
+okpage is meant to be worked on in the cloud, by people and by AIs alike. Nobody should have to set up a machine, and nothing should depend on a terminal on someone's laptop. Editing, checking, testing and releasing all happen in hosted environments that start in moments.
 
-## jslib — `okpage.js`
+This is possible because there is so little to install. With no build chain, a workspace needs Go, protoc and the type checker, and a browser to look at the result. An environment that small is cheap to start, easy to throw away, and simple for an AI agent to drive.
 
-A single ES module bundling:
+Feedback is cloud-based too. Type checks, unit tests and the end-to-end run all return in seconds from wherever the work is being done, so iterating there is as quick as iterating locally.
 
-- **lit-html** — standalone template rendering (not LitElement). ~3.5KB gzipped.
-- **redux** — state management.
-- **Side-effect middleware** — replaces redux-loop with a better API. Reducers return `[state, cmd]` tuples; a middleware intercepts the command and dispatches it as a side effect. ~50 lines. No separate project.
+Today the pieces are a GitHub Codespace to work in, hosted browsers for the end-to-end run, and a small container on Cloud Run to serve the result. These are the current means, not commitments.
 
-### Build
+## Contract
 
-Use esbuild (single Go binary, no Node runtime) to produce `okpage.min.js`. Publish to npm solely so CDNs pick it up. Consumers never run `npm install` — they use an import map:
+One `.proto` file generates both sides: the Go server interface and the JS client. A Go tool reads the file and writes plain ES modules plus `.d.ts` type declarations. Change a field name in the `.proto` and both the server and the page stop checking until they agree again.
 
-```html
-<script type="importmap">
-{
-  "imports": {
-    "okpage": "https://cdn.jsdelivr.net/npm/okpage@0.1.0/dist/okpage.min.js"
-  }
-}
-</script>
+There are two sources of truth for types. Anything that crosses the wire is defined in `.proto`. Anything that stays in the browser is defined in `.d.ts`. Wire types may be used anywhere in the page, so there is never a second client-side copy of a server type. Page types never leave the page.
 
-<script type="module">
-  import { html, render, createStore } from "okpage"
-</script>
-```
+Generated code runs, though you did not write it. That is acceptable because the output is plain JS that you can open and read.
 
-lit-html source is vendored into the bundle — one file, no transitive CDN fetches.
-
-### Shadow DOM for CSS isolation
-
-Each component is a plain custom element with a shadow root. No base class needed.
-
-```javascript
-import { html, render } from "okpage"
-
-class MyWidget extends HTMLElement {
-  connectedCallback() {
-    this.attachShadow({ mode: "open" })
-    render(this.template(), this.shadowRoot)
-  }
-  template() {
-    return html`
-      <style>h1 { color: tomato }</style>
-      <h1>Scoped</h1>
-    `
-  }
-}
-customElements.define("my-widget", MyWidget)
-```
-
----
-
-## proto — Go CLI for JS + type codegen
-
-A Go tool (usable as a `protoc` plugin or standalone) that reads `.proto` files and generates:
-
-1. **`.js` files** — plain ES module classes with `toJSON()` / `fromJSON()`, plus a Twirp RPC client per service using `fetch()`.
-2. **`.d.ts` files** — TypeScript declaration files describing the same shapes. These are never shipped to the browser — they exist only so VS Code can typecheck your JS.
-
-### Why not use protobuf binary in the browser?
-
-Twirp speaks JSON over plain HTTP POST. The generated client is trivial — no binary framing, no custom transport. Skipping binary protobuf keeps the generated JS small and the Go codegen simple.
-
-### Proto-to-type mapping
-
-| Proto type                     | JS runtime          | `.d.ts` type          |
-|--------------------------------|---------------------|-----------------------|
-| `string`                       | string              | `string`              |
-| `int32`, `float`, `double`     | number              | `number`              |
-| `int64`, `uint64`              | string              | `string`              |
-| `bool`                         | boolean             | `boolean`             |
-| `bytes`                        | string (base64)     | `string`              |
-| `repeated T`                   | array               | `T[]`                 |
-| `map<K,V>`                     | object              | `Record<K, V>`        |
-| nested message                 | nested object       | nested interface      |
-| `oneof`                        | union fields        | discriminated union   |
-| `google.protobuf.Timestamp`    | string (ISO 8601)   | `string`              |
-
-### Example
-
-Given this proto:
-
-```protobuf
-message Todo {
-  string id = 1;
-  string title = 2;
-  bool completed = 3;
-}
-
-service TodoService {
-  rpc CreateTodo(Todo) returns (Todo);
-  rpc ListTodos(Empty) returns (TodoList);
-}
-```
-
-The CLI generates:
-
-**`todo.js`** — runtime code, shipped to browser:
-
-```javascript
-export function createTodo(req, opts) {
-  return _call("/twirp/todo.TodoService/CreateTodo", req, opts)
-}
-
-export function listTodos(req, opts) {
-  return _call("/twirp/todo.TodoService/ListTodos", req, opts)
-}
-```
-
-The `_call` function uses `fetch()` by default. The remote call implementation is pluggable — pass a different function via `opts` for testing or non-HTTP transports.
-
-**`todo.d.ts`** — type declarations, never shipped:
-
-```typescript
-export interface Todo {
-  id: string
-  title: string
-  completed: boolean
-}
-
-export interface TodoList {
-  todos: Todo[]
-}
-
-export interface CallOptions {
-  baseUrl?: string
-  fetcher?: (url: string, init: RequestInit) => Promise<Response>
-}
-
-export function createTodo(req: Todo, opts?: CallOptions): Promise<Todo>
-export function listTodos(req: {}, opts?: CallOptions): Promise<TodoList>
-```
-
-### Scope
-
-Support the subset of proto3 that the project actually uses. Be explicit about what is not supported (e.g., extensions, proto2 groups, streaming). Oneofs and well-known types (Timestamp, Wrappers) are worth doing. Full conformance is not a goal.
-
----
-
-## Typechecking — red squiggles without TypeScript
-
-The generated `.d.ts` files plus a `jsconfig.json` give you full editor typechecking on plain `.js` files.
-
-### Project setup
-
-**`jsconfig.json`** at repo root:
-
-```json
-{
-  "compilerOptions": {
-    "checkJs": true,
-    "strict": true,
-    "target": "ES2022",
-    "module": "ES2022"
-  },
-  "include": ["src/**/*", "generated/**/*"]
-}
-```
-
-That's it. No TypeScript compilation step. VS Code reads this file, enables its built-in TypeScript language service on your JS, and uses the `.d.ts` files for type information.
-
-### What you get
-
-```javascript
+```js
 import { createTodo } from "./generated/todo.js"
-import { html, render } from "okpage"
 
-async function handleSubmit(title) {
-  const todo = await createTodo({ titel: title })
-  //                               ~~~~~~
-  //  red squiggle: 'titel' does not exist in type 'Todo'
-  //  Did you mean 'title'?
+const todo = await createTodo({ titel: "Buy milk" })
+//                              ~~~~~
+// 'titel' does not exist in type 'Todo'. Did you mean 'title'?
+```
 
-  render(html`<li>${todo.complted}</li>`, target)
-  //                     ~~~~~~~~
-  //  red squiggle: Property 'complted' does not exist on type 'Todo'
-  //  Did you mean 'completed'?
+## Server
+
+The server is Go with Twirp. Twirp speaks JSON over plain HTTP POST on Go's standard `net/http`, so a call can be read in the network tab and repeated with `curl`. There is no binary framing and no custom transport.
+
+The JSON field names the server emits and the names the generated client expects must be the same convention. The code generator owns that choice so nobody else has to think about it.
+
+## Page
+
+Views are lit-html templates rendered into ordinary DOM. A view is a function from state to a template. Styles live in `.css` files, loaded with `<link>`, ordered with `@layer` and kept local with `@scope`. Shadow DOM is for widgets meant to be embedded in pages you do not control.
+
+State changes go through one function, `update`. It takes the current state and a message and returns the new state plus a list of effects. An effect is a plain object that describes work to be done, such as an RPC. A single interpreter carries effects out and feeds the results back in as messages. Nothing else in the page touches the network.
+
+URL changes arrive as messages like any other event, and going somewhere is an effect. Routing needs no library and is tested the same way as everything else.
+
+```js
+/** @returns {[State, Effect[]]} */
+export function update(state, msg) {
+  switch (msg.type) {
+    case "add":
+      return [{ ...state, saving: true }, [{ type: "rpc.createTodo", req: { title: msg.title } }]]
+    case "created":
+      return [{ ...state, saving: false, todos: [...state.todos, msg.todo] }, []]
+    case "failed":
+      return [{ ...state, saving: false, error: msg.error }, []]
+    default: {
+      /** @type {never} */
+      const unhandled = msg
+      return [state, []]
+    }
+  }
 }
-```
 
-Autocomplete shows you exactly the fields the proto defines. Hover shows the types. Go-to-definition jumps to the `.d.ts`. All without compiling anything.
-
-### CI enforcement
-
-```yaml
-# In your GitHub Action
-- run: npx tsc --noEmit --project jsconfig.json
-```
-
-`tsc` checks and exits. It never produces output files. This is the one place Node.js appears in the build pipeline. If someone ignores the red squiggles and pushes bad code, CI catches it.
-
-### Hand-written application code
-
-For your own (non-generated) JS, use JSDoc annotations for types:
-
-```javascript
-/**
- * @param {import("./generated/todo.js").Todo} todo
- * @returns {import("lit-html").TemplateResult}
- */
-function renderTodo(todo) {
-  return html`<li class=${todo.completed ? "done" : ""}>${todo.title}</li>`
-}
-```
-
-JSDoc keeps the type information inline with the code. The `.d.ts` files handle the generated stuff; JSDoc handles the glue you write by hand.
-
----
-
-## twirp — backend + deployment
-
-### Structure
-
-```
-twirp/
-├── cmd/server/main.go           → http.ListenAndServe with Twirp handler
-├── rpc/todo/service.proto        → proto definitions (shared with JS codegen)
-├── rpc/todo/service.twirp.go     → generated Go server/client
-├── internal/todoserver/
-│   ├── server.go                 → implements the Twirp service interface
-│   └── server_test.go            → Go tests + fixture generation
-├── testdata/fixtures/            → JSON request/response pairs for client-side tests
-├── Dockerfile                    → multi-stage Go build → distroless
-└── cloudrun.yaml                 → GCP Cloud Run service config
-```
-
-### Fixture generation from server tests
-
-Go server tests exercise every RPC method. A test helper writes each request/response pair to `testdata/fixtures/` as JSON. These fixtures are committed (or generated in CI) and loaded by client-side QUnit tests to verify the JS client produces correct payloads and parses responses correctly — without hitting a live server.
-
-```go
-// In server_test.go
-func TestCreateTodo(t *testing.T) {
-    req := &pb.Todo{Title: "Buy milk"}
-    resp, err := server.CreateTodo(ctx, req)
-    // ... assertions ...
-    writeFixture(t, "create_todo", req, resp)  // writes JSON to testdata/fixtures/
-}
-```
-
-```javascript
-// In QUnit test
-import { createTodo } from "../generated/todo.js"
-import fixtures from "./fixtures/create_todo.json" assert { type: "json" }
-
-QUnit.test("createTodo sends correct request", async (assert) => {
-  const result = await createTodo(fixtures.request, {
-    fetcher: fakeFetcher(fixtures.response)
-  })
-  assert.deepEqual(result, fixtures.response)
+QUnit.test("add asks the server", (assert) => {
+  const [state, effects] = update(init, { type: "add", title: "milk" })
+  assert.true(state.saving)
+  assert.deepEqual(effects, [{ type: "rpc.createTodo", req: { title: "milk" } }])
 })
 ```
 
-### Cloud Run deployment
+The test needs no mocks, no network and no DOM. The `never` line turns a forgotten message into a red squiggle.
 
-Twirp runs on Go's `net/http` — nothing exotic. Multi-stage Docker build produces a small image. Cloud Run serves it with automatic scaling and HTTPS.
+## Types
 
----
+Source files are plain JS. Types live in `.d.ts` files, generated or hand-written, and JSDoc comments point at them. A `jsconfig.json` with `checkJs` and `strict` turns on checking. Nothing is compiled.
 
-## Testing — QUnit in the browser
+The checker is `tsc`, which since TypeScript 7 is a native program with a built-in language server. It is fast enough to run on every edit, so the editor, an AI agent and CI all use the same tool and cannot disagree. CI is the backstop, not the main event.
 
-### Philosophy
+The source is not `.ts` because browsers do not run `.ts`. If they ever do, this section changes.
 
-Tests are ES modules loaded via `<script type="module">`. No test bundler. QUnit and tests load async in the browser.
+## Tests
 
-### Unit tests (frontend-only)
+A test is a web page. It loads QUnit and the test modules with `<script type="module">`, and the browser runs them. There is no test bundler.
 
-A test HTML page:
+Most tests call `update` and compare what comes back. Some render a view into a detached node and look at the DOM. Some run the effect interpreter against fixtures, which are request and response pairs written by the Go server tests and committed to the repo, so a contract change shows up in a diff. Some replay a recorded list of messages and check the final state.
 
-```html
-<!DOCTYPE html>
-<html>
-<head>
-  <link rel="stylesheet" href="https://code.jquery.com/qunit/qunit-2.20.1.css">
-</head>
-<body>
-  <div id="qunit"></div>
-  <script src="https://code.jquery.com/qunit/qunit-2.20.1.js"></script>
-  <script type="importmap">
-  {
-    "imports": {
-      "okpage": "https://cdn.jsdelivr.net/npm/okpage@0.1.0/dist/okpage.min.js"
-    }
-  }
-  </script>
-  <script type="module" src="./tests/store.test.js"></script>
-  <script type="module" src="./tests/todo.test.js"></script>
-</body>
-</html>
-```
+One end-to-end smoke test drives a real browser against a real server. It exists to prove the pieces are wired together, and it is quick enough for a person or an AI to run on demand.
 
-### BrowserStack + GitHub Actions (e2e)
+## Dependencies
 
-1. Go server starts in the CI runner.
-2. `browserstack/github-actions/setup-local` creates a tunnel.
-3. `browserstack-runner` (the one Node CLI dev-dependency) navigates BrowserStack browsers to the QUnit test page and reports results.
-4. Build fails on any QUnit assertion failure with the failure message in CI output.
+Third-party code is vendored. Each dependency is a file committed to the repo and served by your own server, with an import map giving it a name. There is no CDN and no install step for the page.
 
-```yaml
-name: e2e
-on: [push, pull_request]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+npm is used for one thing: fetching the type checker. It plays no part in what the browser loads.
 
-      - name: Build and start server
-        run: |
-          go build -o server ./cmd/server
-          ./server &
+## Summary
 
-      - uses: browserstack/github-actions/setup-env@master
-        with:
-          username: ${{ secrets.BROWSERSTACK_USERNAME }}
-          access-key: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
+| Area | Choice | Reason |
+| --- | --- | --- |
+| Contract | `.proto`, generating Go and JS | One definition, checked on both sides |
+| Server | Go with Twirp, JSON over POST | Readable on the wire, standard `net/http` |
+| View | lit-html in ordinary DOM | Real HTML templates, no compile step |
+| Styles | `.css` files with `@layer` and `@scope` | The platform already isolates styles |
+| State | One `update` function, effects as data | Tested by calling it |
+| Types | JS with JSDoc and `.d.ts`, checked by `tsc` | Squiggles without compiling |
+| Tests | QUnit pages, committed fixtures, one smoke test | Feedback in seconds |
+| Dependencies | Vendored files and an import map | Nothing fetched at run time |
+| Environment | Cloud workspace, hosted browsers, small container | No local setup, for people or AIs |
 
-      - uses: browserstack/github-actions/setup-local@master
-        with:
-          local-testing: start
+## Conventions
 
-      - name: Run QUnit tests on BrowserStack
-        run: npx browserstack-runner
+No semicolons. Double quotes for strings. Not much code, so anyone can convert it to the style they prefer.
 
-      - name: Typecheck
-        run: npx tsc --noEmit --project jsconfig.json
+## Open questions
 
-      - uses: browserstack/github-actions/setup-local@master
-        with:
-          local-testing: stop
-```
+- Should `okpage.js` be a bundle, or a short readable file that sits beside vendored lit-html? The second removes the last build step, if lit-html's core module can be served as it ships.
+- Should the code generator also emit the effect types, the result messages and the interpreter for each service? A lighter form is one generated map of method names to request and response types, from which the library derives the rest.
+- TypeScript 7 dropped some JSDoc features on purpose. Which ones, and does okpage use any of them?
 
-### Future: Go CLI for BrowserStack
+## Scope
 
-`browserstack-runner` is a Node tool. A Go CLI that drives BrowserStack's Automate REST API + Selenium WebDriver protocol directly would eliminate the last Node runtime dependency from CI. Not a priority for v1 but a natural evolution.
+okpage is not a framework. It is a small library, a code generator and a set of patterns.
 
----
+It is not production-hardened. It shows that modern browser standards make the usual framework, bundler and Node stack optional for many applications.
 
-## Style conventions
-
-- No semicolons.
-- Double quotes for strings.
-- Not much code — people can convert to whatever style they want.
-
----
-
-## Development
-
-All development happens in GitHub Codespaces. The devcontainer needs: Go, `protoc`, and a browser preview port. That's the environment.
-
----
-
-## What okpage is not
-
-- Not a framework. It's a small library, a codegen tool, and a set of patterns.
-- Not production-hardened (yet). It's a demonstration that modern browser standards make the React/webpack/Node stack optional for many applications.
-- Not anti-TypeScript. It uses TypeScript's language service for checking. It just doesn't use TypeScript as a compilation target.
+It is not against TypeScript or Node. It uses TypeScript's checker on every edit. It only declines to put a tool between the file you wrote and the browser.
